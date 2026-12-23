@@ -1,6 +1,6 @@
 {
   "name": "dushu-reader",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "读书 - iOS 规范手机阅读器安卓打包工程",
   "scripts": {
     "build": "echo 'Static web assets ready in www/'",
@@ -8,7 +8,9 @@
     "open": "npx cap open android"
   },
   "dependencies": {
+    "@capacitor-community/text-to-speech": "4.0.2",
     "@capacitor/android": "^6.1.2",
+    "@capacitor/app": "^6.0.1",
     "@capacitor/core": "^6.1.2"
   },
   "devDependencies": {
