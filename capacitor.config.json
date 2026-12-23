@@ -1,0 +1,12 @@
+{
+  "appId": "com.dushu.reader",
+  "appName": "读书",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
