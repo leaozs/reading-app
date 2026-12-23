@@ -1392,9 +1392,14 @@
 
         <div class="source-chips" id="sourceChips"></div>
 
-        <div class="notice-banner">
-          此网页预览可管理、启用和自定义书源解析规则（类似阅读 App 的 CSS/JSON 规则），并实时检索内置公版经典书库。<strong>真实跨站爬虫抓取</strong>需打包为原生 Android APK 或搭配代理后端执行。
+        <div class="notice-banner" id="searchNoticeBanner">
+          在安卓 App 中搜索时，会自动并发请求你已启用的真实书源网址，点击结果即可<strong>自动抓取正文并导入书架</strong>。
         </div>
+        <div class="section-label" id="onlineResultHeader" style="display:none;">
+          <span>在线书源结果</span>
+          <span id="onlineResultCount"></span>
+        </div>
+        <div class="ios-list" id="onlineResultsList" style="display:none;margin-bottom:14px;"></div>
 
         <div class="section-label">
           <span id="searchResultTitle">全部书源结果</span>
@@ -1642,9 +1647,10 @@
 
       <div class="setting-group">
         <div class="setting-label"><span>新增自定义爬虫书源规则</span></div>
-        <input class="form-field" id="newSourceName" placeholder="书源名称（如：古籍书屋）" />
-        <input class="form-field" id="newSourceUrl" placeholder="搜索接口模板（如：https://example.com/search?q={{key}}）" />
-        <input class="form-field" id="newSourceRule" placeholder="正文选择器（如：#content p）" />
+        <input class="form-field" id="newSourceName" placeholder="书源名称（如：某小说网）" />
+        <input class="form-field" id="newSourceUrl" placeholder="搜索网址模板（含 {{key}}，如：https://xxx.com/s?q={{key}}）" />
+        <input class="form-field" id="newSourceListRule" placeholder="结果链接选择器（可选，留空自动识别，如：.book-item a）" />
+        <input class="form-field" id="newSourceRule" placeholder="正文选择器（可选，默认 #content p 或智能提取）" />
         <button class="pill-btn primary" id="btnAddSource" style="width:100%;justify-content:center;height:38px;font-size:14px;">保存书源规则</button>
       </div>
     </div>
@@ -2033,8 +2039,9 @@
             <div class="ios-row-main">
               <div class="ios-row-title">${s.name}</div>
               <div class="ios-row-sub" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;">${s.url}</div>
-              <div class="ios-row-sub" style="font-size:11px;margin-top:2px;">选择器：${s.rule}</div>
+              <div class="ios-row-sub" style="font-size:11px;margin-top:2px;">正文选择器：${escapeHtml(s.rule || '智能提取')}</div>
             </div>
+            ${s.id.startsWith('src-custom-') ? `<button class="pill-btn" data-delete-source="${s.id}" type="button" style="color:var(--danger);background:rgba(255,59,48,0.12);padding:0 10px;height:28px;font-size:12px;">删除</button>` : ''}
             <button class="ios-switch ${s.enabled ? 'on' : ''}" data-toggle-source="${s.id}" aria-label="切换 ${s.name}"></button>
           </div>
         `).join('');
@@ -2048,6 +2055,17 @@
             renderSourceManageList();
             renderSearchChips();
             renderSearchResults();
+          });
+        });
+        $('sourceManageList').querySelectorAll('[data-delete-source]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = btn.dataset.deleteSource;
+            state.sources = state.sources.filter((x) => x.id !== id);
+            saveState();
+            renderSourceManageList();
+            renderSearchChips();
+            renderSearchResults();
+            showToast('已删除自定义书源');
           });
         });
       }
@@ -2201,13 +2219,21 @@
         switchTab('reader');
       }
 
-      // TTS Engine using Web Speech API
+      // TTS Engine: Native Android Capacitor TextToSpeech (inside APK) + Web Speech API fallback (browser)
+      function getNativeTTS() {
+        const cap = window.Capacitor;
+        if (cap && cap.Plugins && cap.Plugins.TextToSpeech && typeof cap.Plugins.TextToSpeech.speak === 'function') {
+          return cap.Plugins.TextToSpeech;
+        }
+        return null;
+      }
+
       function hasSpeech() {
-        return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+        return Boolean(getNativeTTS()) || (typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined');
       }
 
       function pickChineseVoice() {
-        if (!hasSpeech()) return null;
+        if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
         const voices = window.speechSynthesis.getVoices() || [];
         return voices.find((v) => /zh[-_]CN/i.test(v.lang))
           || voices.find((v) => /^zh/i.test(v.lang))
@@ -2232,9 +2258,9 @@
         }
       }
 
-      function startSpeakingFrom(idx) {
+      async function startSpeakingFrom(idx) {
         if (!hasSpeech()) {
-          showToast('当前浏览器不支持语音朗读 API');
+          showToast('当前环境不支持语音朗读');
           return;
         }
         const book = getBook(state.currentBookId);
@@ -2245,7 +2271,6 @@
         }
         ttsToken += 1;
         const myToken = ttsToken;
-        window.speechSynthesis.cancel();
         ttsActive = true;
         ttsPaused = false;
         ttsParagraphIdx = idx;
@@ -2254,6 +2279,30 @@
         highlightParagraph(idx);
         updateTTSUI();
 
+        const nativeTTS = getNativeTTS();
+        if (nativeTTS) {
+          try {
+            await nativeTTS.stop().catch(() => {});
+            if (myToken !== ttsToken || ttsPaused) return;
+            await nativeTTS.speak({
+              text: book.paragraphs[idx],
+              lang: 'zh-CN',
+              rate: Number(state.ttsRate) || 1.0,
+              pitch: 1.0,
+              volume: 1.0
+            });
+            if (myToken !== ttsToken || ttsPaused) return;
+            startSpeakingFrom(idx + 1);
+          } catch (err) {
+            if (myToken !== ttsToken) return;
+            stopTTS(true);
+            showToast('系统语音朗读失败，请检查手机「文字转语音」设置');
+          }
+          return;
+        }
+
+        // Browser Web Speech API fallback
+        try { window.speechSynthesis.cancel(); } catch (e) {}
         const utter = new SpeechSynthesisUtterance(book.paragraphs[idx]);
         utter.lang = 'zh-CN';
         utter.rate = state.ttsRate;
@@ -2282,23 +2331,32 @@
           startSpeakingFrom(ttsParagraphIdx);
           return;
         }
+        const nativeTTS = getNativeTTS();
         if (ttsPaused) {
           ttsPaused = false;
-          if (hasSpeech() && window.speechSynthesis.paused) {
+          if (!nativeTTS && hasSpeech() && window.speechSynthesis.paused) {
             window.speechSynthesis.resume();
           } else {
             startSpeakingFrom(ttsParagraphIdx);
           }
         } else {
           ttsPaused = true;
-          if (hasSpeech()) window.speechSynthesis.pause();
+          ttsToken += 1;
+          if (nativeTTS) {
+            nativeTTS.stop().catch(() => {});
+          } else if (hasSpeech()) {
+            try { window.speechSynthesis.pause(); } catch (e) {}
+          }
         }
         updateTTSUI();
       }
 
       function stopTTS(silent) {
         ttsToken += 1;
-        if (hasSpeech()) {
+        const nativeTTS = getNativeTTS();
+        if (nativeTTS) {
+          nativeTTS.stop().catch(() => {});
+        } else if (hasSpeech()) {
           try { window.speechSynthesis.cancel(); } catch (e) {}
         }
         ttsActive = false;
@@ -2687,8 +2745,6 @@
       $('btnRunSearch').addEventListener('click', () => {
         state.searchQuery = $('searchInput').value;
         renderSearchResults();
-        const enabledCount = state.sources.filter((s) => s.enabled).length;
-        showToast(`已在 ${enabledCount} 个已启用书源中完成检索`);
       });
       $('btnClearSearch').addEventListener('click', () => {
         state.searchQuery = '';
@@ -2699,20 +2755,27 @@
       $('btnAddSource').addEventListener('click', () => {
         const name = $('newSourceName').value.trim();
         const url = $('newSourceUrl').value.trim();
-        const rule = $('newSourceRule').value.trim() || 'p';
+        const listRule = $('newSourceListRule').value.trim();
+        const rule = $('newSourceRule').value.trim() || '#content p';
         if (!name || !url) {
-          showToast('请填写书源名称和搜索接口模板');
+          showToast('请填写书源名称和搜索网址模板');
+          return;
+        }
+        if (!/^https?:\/\//i.test(url)) {
+          showToast('搜索网址请以 http:// 或 https:// 开头');
           return;
         }
         state.sources.push({
           id: 'src-custom-' + Date.now(),
           name,
           url,
+          listRule,
           rule,
           enabled: true
         });
         $('newSourceName').value = '';
         $('newSourceUrl').value = '';
+        $('newSourceListRule').value = '';
         $('newSourceRule').value = '';
         saveState();
         renderSourceManageList();
@@ -2721,9 +2784,268 @@
         showToast(`已添加书源：${name}`);
       });
 
+      // --- Native HTTP Fetching via CapacitorHttp (no CORS inside Android APK) ---
+      async function nativeHttpGet(url) {
+        const cap = window.Capacitor;
+        if (cap && cap.Plugins && cap.Plugins.CapacitorHttp && typeof cap.Plugins.CapacitorHttp.get === 'function') {
+          const res = await cap.Plugins.CapacitorHttp.get({
+            url,
+            headers: {
+              'Accept': 'text/html,application/json,text/plain,*/*',
+              'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
+            },
+            responseType: 'text'
+          });
+          if (res.status >= 400) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+        }
+        // Fallback for normal web preview
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return await resp.text();
+      }
+
+      function resolveUrl(href, baseUrl) {
+        try {
+          return new URL(href, baseUrl).href;
+        } catch (e) {
+          return href;
+        }
+      }
+
+      function isRealSource(s) {
+        return s && s.enabled && /^https?:\/\//i.test(s.url) && !s.url.includes('example.org') && !s.url.includes('example.com');
+      }
+
+      async function searchOnlineSources(keyword) {
+        const header = $('onlineResultHeader');
+        const listEl = $('onlineResultsList');
+        const countEl = $('onlineResultCount');
+        const q = keyword.trim();
+        if (!q) {
+          header.style.display = 'none';
+          listEl.style.display = 'none';
+          return;
+        }
+        const realSources = state.sources.filter((s) => {
+          if (!isRealSource(s)) return false;
+          if (state.selectedSourceId !== 'all' && s.id !== state.selectedSourceId) return false;
+          return true;
+        });
+
+        if (!realSources.length) {
+          header.style.display = 'flex';
+          countEl.textContent = '0 个在线书源';
+          listEl.style.display = 'block';
+          listEl.innerHTML = `<div style="padding:16px;text-align:center;color:var(--text-secondary);font-size:13px;">还没有可联网的真实书源。点右上角「管理书源」添加带 <code>{{key}}</code> 的真实书源网址即可搜书并自动导入。</div>`;
+          return;
+        }
+
+        header.style.display = 'flex';
+        countEl.textContent = '正在搜索…';
+        listEl.style.display = 'block';
+        listEl.innerHTML = `<div style="padding:16px;text-align:center;color:var(--text-secondary);font-size:13px;">正在从 ${realSources.length} 个在线书源检索“${escapeHtml(q)}”…</div>`;
+
+        const results = [];
+        const errors = [];
+
+        await Promise.all(realSources.map(async (srcObj) => {
+          const searchUrl = srcObj.url.replace(/\{\{key\}\}/g, encodeURIComponent(q));
+          try {
+            const raw = await nativeHttpGet(searchUrl);
+            const trimmed = raw.trim();
+            if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+              const data = JSON.parse(trimmed);
+              const arr = Array.isArray(data) ? data : (data.results || data.data || data.books || []);
+              arr.slice(0, 12).forEach((item) => {
+                const title = item.title || item.name || item.bookName;
+                const link = item.url || item.link || (item.formats && (item.formats['text/plain; charset=utf-8'] || item.formats['text/plain'] || item.formats['text/html']));
+                if (title && link) {
+                  results.push({
+                    title: String(title).trim(),
+                    author: Array.isArray(item.authors) ? item.authors.map((a) => a.name || a).join(', ') : (item.author || srcObj.name),
+                    url: resolveUrl(String(link), searchUrl),
+                    source: srcObj
+                  });
+                }
+              });
+            } else {
+              const doc = new DOMParser().parseFromString(raw, 'text/html');
+              const selector = srcObj.listRule || 'a[href]';
+              const anchors = Array.from(doc.querySelectorAll(selector));
+              const seen = new Set();
+              for (const el of anchors) {
+                const a = el.tagName === 'A' ? el : el.querySelector('a[href]');
+                if (!a) continue;
+                const title = (a.textContent || '').replace(/\s+/g, ' ').trim();
+                const href = a.getAttribute('href') || '';
+                if (!title || title.length < 1 || title.length > 60) continue;
+                if (!srcObj.listRule && !title.toLowerCase().includes(q.toLowerCase())) continue;
+                if (!href || href.startsWith('javascript:') || href === '#') continue;
+                const fullUrl = resolveUrl(href, searchUrl);
+                if (seen.has(fullUrl)) continue;
+                seen.add(fullUrl);
+                results.push({ title, author: srcObj.name, url: fullUrl, source: srcObj });
+                if (seen.size >= 15) break;
+              }
+            }
+          } catch (err) {
+            errors.push(`${srcObj.name}：${err.message || '请求失败'}`);
+          }
+        }));
+
+        if (!results.length) {
+          countEl.textContent = '0 条';
+          const errTip = errors.length ? `<div style="margin-top:6px;font-size:12px;color:var(--danger);">${escapeHtml(errors.join('；'))}</div>` : '';
+          listEl.innerHTML = `<div style="padding:18px 14px;text-align:center;color:var(--text-secondary);font-size:13px;">未从在线书源抓到匹配书籍。${errTip}</div>`;
+          return;
+        }
+
+        countEl.textContent = `${results.length} 条`;
+        listEl.innerHTML = results.map((item, idx) => `
+          <div class="ios-row" data-online-idx="${idx}">
+            <div class="ios-row-main">
+              <div class="ios-row-title">${escapeHtml(item.title)}</div>
+              <div class="ios-row-sub">${escapeHtml(item.author)} · 点击自动抓取正文并导入</div>
+              <span class="source-badge">${escapeHtml(item.source.name)}</span>
+            </div>
+            <button class="pill-btn primary" type="button">导入阅读</button>
+          </div>
+        `).join('');
+
+        listEl.querySelectorAll('[data-online-idx]').forEach((row) => {
+          row.addEventListener('click', () => autoImportOnlineBook(results[Number(row.dataset.onlineIdx)]));
+        });
+      }
+
+      async function autoImportOnlineBook(item) {
+        showToast(`正在抓取《${item.title}》…`);
+        try {
+          const raw = await nativeHttpGet(item.url);
+          let paragraphs = [];
+          const trimmed = raw.trim();
+          if (trimmed.startsWith('{')) {
+            const obj = JSON.parse(trimmed);
+            const text = obj.content || obj.text || (Array.isArray(obj.paragraphs) ? obj.paragraphs.join('\n') : '');
+            paragraphs = String(text).split(/\r?\n+/).map((p) => p.trim()).filter(Boolean);
+          } else if (/<(html|body|p|div|br)/i.test(raw)) {
+            const doc = new DOMParser().parseFromString(raw, 'text/html');
+            const rule = item.source && item.source.rule ? item.source.rule : '#content p';
+            let nodes = [];
+            try {
+              nodes = Array.from(doc.querySelectorAll(rule));
+            } catch (e) {
+              nodes = [];
+            }
+            if (!nodes.length) {
+              nodes = Array.from(doc.querySelectorAll('#content, .content, article, .chapter-content, p'));
+            }
+            const rawLines = [];
+            nodes.forEach((n) => {
+              const txt = (n.innerText || n.textContent || '').trim();
+              if (txt) rawLines.push(...txt.split(/\r?\n+/));
+            });
+            paragraphs = rawLines.map((p) => p.trim()).filter((p) => p.length >= 2);
+          } else {
+            paragraphs = raw.split(/\r?\n+/).map((p) => p.trim()).filter(Boolean);
+          }
+
+          if (!paragraphs.length) {
+            showToast('抓取成功但未提取到正文，请调整书源正文选择器');
+            return;
+          }
+
+          const newBook = {
+            id: 'online-' + Date.now(),
+            title: item.title,
+            author: item.author || item.source.name,
+            sourceId: 'src-local',
+            isLocal: true,
+            gradient: COVER_GRADIENTS[state.importedBooks.length % COVER_GRADIENTS.length],
+            chapterLabel: `在线导入 · 共 ${paragraphs.length} 段`,
+            tags: ['在线导入', item.source.name],
+            paragraphs: paragraphs.slice(0, 1500)
+          };
+          state.importedBooks.unshift(newBook);
+          saveState();
+          renderLibrary();
+          openBook(newBook.id);
+          showToast(`已自动导入《${newBook.title}》`);
+        } catch (err) {
+          showToast(`抓取失败：${err.message || '请检查网络或书源网址'}`);
+        }
+      }
+
+      // Override btnRunSearch to also trigger online book-source crawl
+      $('btnRunSearch').addEventListener('click', () => {
+        searchOnlineSources($('searchInput').value);
+      });
+      $('searchInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          searchOnlineSources($('searchInput').value);
+        }
+      });
+
+      // --- Android Hardware / Gesture Back Button Handling ---
+      let lastBackPress = 0;
+      function handleBackPress() {
+        // 1. Close open dropdown menu
+        if ($('moreMenu').classList.contains('open')) {
+          closeMoreMenu();
+          return;
+        }
+        // 2. Close any open bottom sheet
+        const openSheetEl = document.querySelector('.sheet-backdrop.open');
+        if (openSheetEl) {
+          openSheetEl.classList.remove('open');
+          return;
+        }
+        // 3. Close reader dock if open
+        if (readerDockOpen) {
+          setReaderDockOpen(false);
+          return;
+        }
+        // 4. If not on bookshelf/library, return to bookshelf
+        if (state.tab !== 'library') {
+          switchTab('library');
+          return;
+        }
+        // 5. On bookshelf: press back twice within 2 seconds to exit app to home screen
+        const now = Date.now();
+        if (now - lastBackPress < 2000) {
+          const cap = window.Capacitor;
+          if (cap && cap.Plugins && cap.Plugins.App && typeof cap.Plugins.App.exitApp === 'function') {
+            cap.Plugins.App.exitApp();
+          } else {
+            showToast('正在返回桌面…');
+          }
+        } else {
+          lastBackPress = now;
+          showToast('再按一次返回桌面');
+        }
+      }
+
+      function setupAndroidBackButton() {
+        const cap = window.Capacitor;
+        if (cap && cap.Plugins && cap.Plugins.App && typeof cap.Plugins.App.addListener === 'function') {
+          cap.Plugins.App.addListener('backButton', () => {
+            handleBackPress();
+          });
+        }
+        // Also support Android WebView fallback event
+        document.addEventListener('backbutton', (e) => {
+          e.preventDefault();
+          handleBackPress();
+        });
+      }
+
       // Init
       applyThemeAndTypography();
       switchTab('library');
+      setupAndroidBackButton();
     })();
   </script>
 </body>
